@@ -1,0 +1,179 @@
+name: Ephemeral MR Environment
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+env:
+  TFC_ORG: kalyankumar316
+  MR_ENV: dev-mr${{ github.event.pull_request.number }}
+  TF_TOKEN_app_eu_terraform_io: ${{ secrets.TF_API_TOKEN }}
+  TF_VAR_aws_region: us-east-1
+  TF_VAR_layer0_env: dev
+  TF_VAR_lifetime: 24h
+
+jobs:
+  # -----------------------------------------------------------------------
+  # MR opened/updated: create ephemeral TFC workspaces, then deploy layers
+  # -----------------------------------------------------------------------
+  create-environment:
+    name: Spin up ${{ env.MR_ENV }}
+    runs-on: ubuntu-latest
+    if: github.event.action != 'closed'
+
+    steps:
+      # ---- Step 1: meta — create the TFC workspaces for this MR ----------
+      - name: Checkout env-manager (meta)
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/env-manager
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Create MR workspaces in TFC (per-MR meta state)
+        working-directory: ephemeral
+        run: |
+          terraform init
+          terraform workspace select meta-mr${{ github.event.pull_request.number }} 2>/dev/null \
+            || terraform workspace new meta-mr${{ github.event.pull_request.number }}
+          terraform apply -auto-approve \
+            -var="mr_number=${{ github.event.pull_request.number }}" \
+            -var="mr_branch=${{ github.event.pull_request.head.ref }}"
+
+      # ---- Step 2: run layer1 code in dev-mr{N}-layer1 -------------------
+      - name: Checkout layer1-platform
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/layer1-platform
+          ref: ${{ github.repository == 'kalyank316/layer1-platform' && github.event.pull_request.head.ref || 'main' }}
+          path: layer1
+
+      - name: Deploy layer1 into ${{ env.MR_ENV }}-layer1
+        working-directory: layer1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          TF_VAR_env: ${{ env.MR_ENV }}
+        run: |
+          terraform init
+          terraform workspace select ${{ env.MR_ENV }}-layer1
+          terraform apply -auto-approve
+
+      # ---- Step 3: run layer2 code in dev-mr{N}-layer2 -------------------
+      - name: Checkout layer2-app
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/layer2-app
+          ref: ${{ github.repository == 'kalyank316/layer2-app' && github.event.pull_request.head.ref || 'main' }}
+          path: layer2
+
+      - name: Deploy layer2 into ${{ env.MR_ENV }}-layer2
+        working-directory: layer2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          TF_VAR_env: ${{ env.MR_ENV }}
+        run: |
+          terraform init
+          terraform workspace select ${{ env.MR_ENV }}-layer2
+          terraform apply -auto-approve
+
+      # ---- Step 4: tell the developer where to look ----------------------
+      - name: Comment on MR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: [
+                '🚀 **Ephemeral environment ready**',
+                '',
+                '| Workspace | Link |',
+                '|---|---|',
+                `| \`${{ env.MR_ENV }}-layer1\` | [open in TFC](https://app.eu.terraform.io/app/${{ env.TFC_ORG }}/workspaces/${{ env.MR_ENV }}-layer1) |`,
+                `| \`${{ env.MR_ENV }}-layer2\` | [open in TFC](https://app.eu.terraform.io/app/${{ env.TFC_ORG }}/workspaces/${{ env.MR_ENV }}-layer2) |`,
+                '',
+                'Lifetime: 24h (auto-destroyed on MR close or at TTL).'
+              ].join('\n')
+            })
+
+  # -----------------------------------------------------------------------
+  # MR closed/merged: destroy layer resources, then delete the workspaces
+  # -----------------------------------------------------------------------
+  destroy-environment:
+    name: Tear down ${{ env.MR_ENV }}
+    runs-on: ubuntu-latest
+    if: github.event.action == 'closed'
+
+    steps:
+      - name: Checkout layer2-app (main)
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/layer2-app
+          ref: main
+          path: layer2
+
+      - name: Destroy layer2 resources
+        working-directory: layer2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          TF_TOKEN_app_eu_terraform_io: ${{ secrets.TF_API_TOKEN }}
+          TF_VAR_env: ${{ env.MR_ENV }}
+          TF_VAR_aws_region: us-east-1
+          TF_VAR_layer0_env: dev
+        run: |
+          terraform init
+          terraform workspace select ${{ env.MR_ENV }}-layer2
+          terraform destroy -auto-approve
+
+      - name: Checkout layer1-platform (main)
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/layer1-platform
+          ref: main
+          path: layer1
+
+      - name: Destroy layer1 resources
+        working-directory: layer1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          TF_TOKEN_app_eu_terraform_io: ${{ secrets.TF_API_TOKEN }}
+          TF_VAR_env: ${{ env.MR_ENV }}
+          TF_VAR_aws_region: us-east-1
+          TF_VAR_layer0_env: dev
+        run: |
+          terraform init
+          terraform workspace select ${{ env.MR_ENV }}-layer1
+          terraform destroy -auto-approve
+
+      - name: Checkout env-manager (meta)
+        uses: actions/checkout@v4
+        with:
+          repository: kalyank316/env-manager
+
+      - name: Delete MR workspaces from TFC
+        working-directory: ephemeral
+        run: |
+          terraform init
+          terraform workspace select meta-mr${{ github.event.pull_request.number }}
+          terraform destroy -auto-approve \
+            -var="mr_number=${{ github.event.pull_request.number }}" \
+            -var="mr_branch=${{ github.event.pull_request.head.ref }}"
+
+      - name: Comment on MR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '🧹 **Ephemeral environment destroyed** — resources removed, workspaces `dev-mr${{ github.event.pull_request.number }}-layer1` and `-layer2` deleted from Terraform Cloud.'
+            })
